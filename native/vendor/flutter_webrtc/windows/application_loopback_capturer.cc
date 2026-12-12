@@ -569,7 +569,9 @@ void ApplicationLoopbackCapturer::FeederThread() {
   std::vector<int16_t> feed(frames_per_10ms * out_channels, int16_t{0});
 
   // true until the ring has at least 160 ms buffered.
-  bool prebuffering = true;
+  // FFmpeg must see PCM even when a selected window is initially silent.
+  // The zero-filled output below keeps its clock running until WASAPI starts.
+  bool prebuffering = !transport_mode_;
 
   // Feeder diagnostics.
   using FClock = std::chrono::steady_clock;
@@ -590,7 +592,8 @@ void ApplicationLoopbackCapturer::FeederThread() {
   due.QuadPart = -100000LL;  // 10 ms initial delay (100-ns units)
   SetWaitableTimer(timer, &due, /*lPeriod_ms=*/10, nullptr, nullptr, FALSE);
 
-  timeBeginPeriod(10);
+  const UINT timer_resolution = transport_mode_ ? 1u : 10u;
+  timeBeginPeriod(timer_resolution);
 
   // Drift compensation: track wall-clock vs. delivered frames so we never
   // feed audio faster than real-time (which would steadily overfill the
@@ -728,7 +731,7 @@ void ApplicationLoopbackCapturer::FeederThread() {
 
   CancelWaitableTimer(timer);
   CloseHandle(timer);
-  timeEndPeriod(10);
+  timeEndPeriod(timer_resolution);
   if (task) AvRevertMmThreadCharacteristics(task);
   CoUninitialize();
 }

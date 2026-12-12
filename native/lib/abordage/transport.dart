@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import '../lan.dart';
 import 'wire.dart';
 import 'mpegts.dart';
+import 'playout.dart';
 import 'datagram_queue.dart';
 
 class AbordageException implements Exception {
@@ -89,8 +90,12 @@ class AbordageTransport {
     if (!_closed) _commands?.send({'viewers': addresses});
   }
 
-  void retransmit(List<int> blocks) {
-    if (!_closed) _commands?.send({'blocks': blocks});
+  void waitForKeyframe() {
+    if (!_closed) _commands?.send('resync');
+  }
+
+  void retransmit(List<int> blocks, {String? viewer}) {
+    if (!_closed) _commands?.send({'blocks': blocks, 'viewer': viewer});
   }
 
   Future<void> close() async {
@@ -155,10 +160,10 @@ Future<void> _worker(Map<String, dynamic> config) async {
         prefix.length != 20) {
       throw const FormatException('Неверные ключи транспорта.');
     }
+    final lan = config['lan'] as LanRoute?;
     final cipher = BlockCipher(cipherKey, prefix),
         replay = ReplayWindow(),
-        assembler = BlockAssembler();
-    final lan = config['lan'] as LanRoute?;
+        assembler = BlockAssembler(maxWaitMs: lan == null ? 120 : 55);
     final publishing = config['publish'] as bool;
     final port = lan?.port ?? c['port'] as int;
     final InternetAddress server;
@@ -184,12 +189,14 @@ Future<void> _worker(Map<String, dynamic> config) async {
     }
     if (!publishing || (config['playbackPort'] as int) > 0) {
       output = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      tuneUdp(output);
     }
     final clock = Stopwatch()..start(), awaiting = Queue<(Uint8List, int)>();
     socket.writeEventsEnabled = false;
     // Queue only once per destination. Each blocked unicast socket write
     // retains its address, without resending data to the other viewers.
     final targets = <String, DatagramSendQueue>{};
+    final repairs = <String, DatagramSendQueue>{};
     DatagramSendQueue writer(InternetAddress address) => DatagramSendQueue(
       send: (packet) => socket.send(packet, address, port),
       writeInterest: (enabled) {
@@ -204,6 +211,12 @@ Future<void> _worker(Map<String, dynamic> config) async {
       final addresses = lan.group == null || viewers.isEmpty
           ? viewers
           : [lan.group!];
+      if (lan.group != null) {
+        repairs.removeWhere((ip, _) => !viewers.contains(ip));
+        for (final address in viewers) {
+          repairs.putIfAbsent(address, () => writer(InternetAddress(address)));
+        }
+      }
       targets.removeWhere((ip, _) => !addresses.contains(ip));
       for (final address in addresses) {
         targets.putIfAbsent(address, () => writer(InternetAddress(address)));
@@ -268,6 +281,14 @@ Future<void> _worker(Map<String, dynamic> config) async {
     var pendingSince = 0;
     final completed = Queue<ReadyBlock>();
     final joinGate = TsJoinGate();
+    final playout = lan != null && !publishing ? LanPlayout() : null;
+    var lastMediaBlock = 0, resyncs = 0;
+    void resync() {
+      resyncs++;
+      joinGate.reset();
+      playout?.clear();
+    }
+
     void sendControl(int kind) {
       try {
         final number = ++sequence;
@@ -282,7 +303,12 @@ Future<void> _worker(Map<String, dynamic> config) async {
       }
     }
 
-    void transmit(Uint8List encrypted, int number, int timestamp) {
+    void transmit(
+      Uint8List encrypted,
+      int number,
+      int timestamp, {
+      DatagramSendQueue? repair,
+    }) {
       final shards = fragment(encrypted);
       for (var i = 0; i < shards.length; i++) {
         final packet = makePacket(
@@ -297,12 +323,20 @@ Future<void> _worker(Map<String, dynamic> config) async {
           length: encrypted.length,
           payload: shards[i],
         );
-        sendNetwork(packet);
+        if (repair == null) {
+          sendNetwork(packet);
+        } else {
+          repair.add(packet);
+        }
         packets++;
       }
     }
 
     commands.listen((dynamic command) {
+      if (command == 'resync') {
+        resync();
+        return;
+      }
       if (command == 'stop') {
         if (!stopped.isCompleted) stopped.complete();
         return;
@@ -311,10 +345,13 @@ Future<void> _worker(Map<String, dynamic> config) async {
         updateViewers(List<String>.from(command['viewers'] as List));
       }
       if (command is Map && command['blocks'] is List) {
+        final viewer = command['viewer'] as String?;
+        final repair = repairs[viewer] ?? targets[viewer];
+        if (viewer != null && repair == null) return;
         for (final id in (command['blocks'] as List).take(4)) {
           final entry = retransmitCache[id];
           if (entry != null && clock.elapsedMilliseconds - entry.$3 < 250) {
-            transmit(entry.$1, id as int, entry.$2);
+            transmit(entry.$1, id as int, entry.$2, repair: repair);
             retransmissions++;
           }
         }
@@ -341,10 +378,10 @@ Future<void> _worker(Map<String, dynamic> config) async {
             item.$2 & 0xffffffff,
             clock.elapsedMilliseconds,
           );
-          retransmitCache.removeWhere(
-            (_, entry) => clock.elapsedMilliseconds - entry.$3 > 250,
-          );
-          while (retransmitCache.length > 512) {
+          final cutoff = clock.elapsedMilliseconds - 250;
+          while (retransmitCache.length > 512 ||
+              (retransmitCache.isNotEmpty &&
+                  retransmitCache.values.first.$3 < cutoff)) {
             retransmitCache.remove(retransmitCache.keys.first);
           }
           transmit(encrypted, number, item.$2 & 0xffffffff);
@@ -399,24 +436,61 @@ Future<void> _worker(Map<String, dynamic> config) async {
       try {
         while (completed.isNotEmpty && alive) {
           final b = completed.removeFirst();
+          final Uint8List plain;
           try {
-            final plain = await cipher.open(b.encrypted, b.id, b.timestamp);
-            for (final readyTs in joinGate.push(plain)) {
-              sendPlayback(readyTs);
-            }
-            bytes += plain.length;
-          } catch (_) {
+            plain = await cipher.open(b.encrypted, b.id, b.timestamp);
+          } on FormatException {
             authFailures++;
+            continue;
           }
+          if (playout != null &&
+              lastMediaBlock != 0 &&
+              b.id != lastMediaBlock + 1) {
+            // Never feed the remainder of a damaged GOP to MediaCodec.
+            // Already queued complete data is still valid.
+            joinGate.reset();
+            resyncs++;
+          }
+          lastMediaBlock = b.id;
+          for (final ts in joinGate.push(plain)) {
+            if (playout == null) {
+              sendPlayback(ts);
+            } else if (!playout.add(
+              ts,
+              b.timestamp,
+              clock.elapsedMilliseconds,
+            )) {
+              dropped++;
+              resync();
+              break;
+            }
+          }
+          bytes += plain.length;
         }
       } finally {
         receiving = false;
       }
     }
 
+    void drainBlocks() {
+      final blocks = assembler.drain(clock.elapsedMilliseconds);
+      if (blocks.isEmpty) return;
+      for (final b in blocks) {
+        if (completed.length >= 128) {
+          completed.removeFirst();
+          dropped++;
+        }
+        completed.add(b);
+      }
+      unawaited(receiveBlocks());
+    }
+
     network.listen((event) {
       if (event == RawSocketEvent.write && alive) {
         for (final target in targets.values) {
+          target.flush();
+        }
+        for (final target in repairs.values) {
           target.flush();
         }
       }
@@ -452,14 +526,7 @@ Future<void> _worker(Map<String, dynamic> config) async {
         assembler.add(p, clock.elapsedMilliseconds);
       }
 
-      for (final b in assembler.drain(clock.elapsedMilliseconds)) {
-        if (completed.length >= 128) {
-          completed.removeFirst();
-          dropped++;
-        }
-        completed.add(b);
-      }
-      unawaited(receiveBlocks());
+      if (!publishing) drainBlocks();
     });
     input?.listen((event) {
       if (event != RawSocketEvent.read || !alive) return;
@@ -474,21 +541,16 @@ Future<void> _worker(Map<String, dynamic> config) async {
           enqueue(pending.takeBytes(), pendingSince);
         }
         if (!publishing) {
-          for (final b in assembler.drain(clock.elapsedMilliseconds)) {
-            if (completed.length >= 128) {
-              completed.removeFirst();
-              dropped++;
-            }
-            completed.add(b);
-          }
-          final missing = clock.elapsedMilliseconds - lastNackAt >= 50
+          drainBlocks();
+          playout?.flush(clock.elapsedMilliseconds, sendPlayback);
+          final missing =
+              clock.elapsedMilliseconds - lastNackAt >= (lan == null ? 50 : 15)
               ? assembler.missing(clock.elapsedMilliseconds)
               : <int>[];
           if (missing.isNotEmpty) lastNackAt = clock.elapsedMilliseconds;
           if (missing.isNotEmpty) {
             events.send({'type': 'nack', 'blocks': missing});
           }
-          unawaited(receiveBlocks());
         }
       }),
     );
@@ -526,6 +588,8 @@ Future<void> _worker(Map<String, dynamic> config) async {
           'playbackBlocked': playbackWrites?.blocked ?? 0,
           'playbackQueueBytes': playbackWrites?.queuedBytes ?? 0,
           'waitingKeyframe': !joinGate.ready,
+          'resyncs': resyncs,
+          'playoutBytes': playout?.queuedBytes ?? 0,
           'retransmissions': retransmissions,
         });
       }),

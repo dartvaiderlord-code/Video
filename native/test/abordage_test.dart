@@ -158,7 +158,7 @@ void main() {
     expect(WirePacket.parse(bytes, id, key), isNull);
     expect(WirePacket.parse(Uint8List(2000), id, key), isNull);
   });
-  test('high FPS uses GPU encoding, bounded GOP and no output FPS filter', () {
+  test('120 FPS uses direct GPU, a constant clock and bounded GOP', () {
     const profile = CaptureProfile(
       height: 1080,
       fps: 120,
@@ -177,8 +177,7 @@ void main() {
     expect(args.join(' '), isNot(contains('scale_d3d11')));
     expect(args, containsAllInOrder(['-g', '30', '-bf', '0']));
     expect(args, contains('ull'));
-    expect(args, containsAllInOrder(['-fps_mode', 'passthrough']));
-    expect(args, isNot(contains('-r')));
+    expect(args, containsAllInOrder(['-fps_mode', 'cfr', '-r', '120']));
     expect(args.join(' '), isNot(contains('hwdownload')));
     final cpu = encoderArguments(profile, 'dxgi:0:0', 'libx264', 44000);
     expect(cpu.join(' '), contains('hwdownload'));

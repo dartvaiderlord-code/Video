@@ -59,6 +59,49 @@ void main() {
     expect(args.join(' '), contains('framerate=120'));
     expect(args.join(' '), isNot(contains('scale_d3d11')));
   });
+  test(
+    '120 FPS application capture preserves aspect and aligns PCM to wall clock',
+    () {
+      final args = encoderArguments(
+        profile,
+        '123456',
+        'h264_nvenc',
+        44000,
+        audioPort: 44001,
+      );
+      expect(
+        args,
+        containsAllInOrder([
+          'gdigrab',
+          '-framerate',
+          '120',
+          '-i',
+          'hwnd=123456',
+        ]),
+      );
+      expect(
+        args,
+        containsAllInOrder([
+          '-use_wallclock_as_timestamps',
+          '1',
+          '-map',
+          '1:a:0',
+        ]),
+      );
+      expect(args.join(' '), contains('force_original_aspect_ratio=decrease'));
+      expect(args.join(' '), contains('aresample=48000:async=1000'));
+      expect(args, containsAllInOrder(['-fps_mode', 'cfr', '-r', '120']));
+      expect(
+        encoderArguments(
+          const CaptureProfile(fps: 480),
+          'dxgi:0:0',
+          'libx264',
+          44000,
+        ),
+        containsAllInOrder(['-fps_mode', 'passthrough']),
+      );
+    },
+  );
   test('GPU auto never adds libx264 and QSV uses compatible NV12', () {
     const automatic = CaptureProfile(codec: 'auto');
     final plans = encoderAttempts(
@@ -75,8 +118,8 @@ void main() {
       'h264_qsv',
     ]);
     expect(plans.last.processing, CaptureProcessing.compatible);
-    expect(plans.first.processing, CaptureProcessing.compatible);
-    expect(plans[1].processing, CaptureProcessing.directGpu);
+    expect(plans.first.processing, CaptureProcessing.directGpu);
+    expect(plans[1].processing, CaptureProcessing.compatible);
     expect(
       encoderAttempts(
         const CaptureProfile(codec: 'libx264'),

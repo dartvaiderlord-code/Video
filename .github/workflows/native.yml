@@ -261,5 +261,5 @@ jobs:
           unzip -p Pirate-Tavern-Android-APK.zip app-release.apk > app-release.apk
           unzip -tq app-release.apk
           sha256sum app-release.apk >> SHA256SUMS
-          gh release create 2.2.0-lan --draft --target "$GITHUB_SHA" --title 'Пиратский трактир 2.2.0 LAN' \
+          gh release create 2.2.1-lan --draft --target "$GITHUB_SHA" --title 'Пиратский трактир 2.2.1 LAN' \
             --notes "Сборка $GITHUB_SHA" Pirate-Tavern-*.zip app-release.apk SHA256SUMS

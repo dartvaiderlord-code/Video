@@ -65,7 +65,7 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
   final invite = TextEditingController();
   final group = TextEditingController(text: defaultLanGroup);
   final port = TextEditingController(text: '$defaultLanPort');
-  bool local = true, multicast = true;
+  bool local = true, multicast = false;
   Map<String, String> adapters = {};
   String? sendOn, receiveOn;
   bool get lanMode => hostMode
@@ -76,7 +76,9 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
       widget.initialHostMode ??
       (defaultTargetPlatform == TargetPlatform.windows);
   bool working = false;
-  int height = 1080, fps = 120, bitrate = 50;
+  int height = 1080, fps = 120, bitrate = 35;
+  int get captureFps =>
+      local ? (fps > 120 ? 120 : fps) : (fps == 90 ? 60 : fps);
   String codec = 'auto';
   bool keepResolution = true, fullQuality = true, preview = false;
   String? audioSourceId = '0';
@@ -125,7 +127,10 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
         if (captureHeights.contains(saved['height'])) {
           height = saved['height'] as int;
         }
-        if (captureFrameRates.contains(saved['fps'])) fps = saved['fps'] as int;
+        if (captureFrameRates.contains(saved['fps']) ||
+            lanFrameRates.contains(saved['fps'])) {
+          fps = saved['fps'] as int;
+        }
         if (captureBitrates.contains(saved['mbps'])) {
           bitrate = saved['mbps'] as int;
         }
@@ -166,6 +171,8 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) session.inBackground = true;
+    if (state == AppLifecycleState.resumed) session.inBackground = false;
     // Do not leave a capture session running after the app is detached.
     if (state == AppLifecycleState.detached) unawaited(session.stop());
   }
@@ -288,11 +295,21 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
   Future<void> _refreshSources() async {
     setState(() => working = true);
     try {
-      final list = await session.sources();
+      // The legacy WebRTC list also contains numeric monitor IDs. Those
+      // are not HWNDs, so never offer them to the gdigrab window encoder.
+      final list = (await session.sources())
+          .where(
+            (s) =>
+                s.id.startsWith('dxgi:') ||
+                (s.type == SourceType.Window && (int.tryParse(s.id) ?? 0) > 0),
+          )
+          .toList();
       if (mounted) {
         setState(() {
           sources = list;
-          source = list.isEmpty ? null : list.first;
+          source = source == null
+              ? list.firstOrNull
+              : list.where((s) => s.id == source!.id).firstOrNull;
           if (audioSourceId != null &&
               audioSourceId != '0' &&
               !list.any(
@@ -353,7 +370,7 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
           source!,
           CaptureProfile(
             height: height,
-            fps: fps,
+            fps: captureFps,
             mbps: bitrate,
             codec: codec,
             keepResolution: keepResolution,
@@ -437,6 +454,21 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
             },
     ),
   );
+
+  Widget _profileButton(int lines, int rate, int mbps) {
+    final selected = height == lines && captureFps == rate && bitrate == mbps;
+    return ChoiceChip(
+      label: Text('${lines}p · $rate FPS'),
+      selected: selected,
+      onSelected: locked
+          ? null
+          : (_) => setState(() {
+              height = lines;
+              fps = rate;
+              bitrate = mbps;
+            }),
+    );
+  }
 
   Widget _adapter() {
     final value = hostMode ? sendOn : receiveOn;
@@ -658,8 +690,8 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                       title: Text(multicast ? 'Multicast' : 'Unicast'),
                       subtitle: Text(
                         multicast
-                            ? 'Один поток для всех. Если Wi-Fi блокирует multicast, выключите этот режим.'
-                            : 'Капитан отправляет отдельную копию каждому зрителю.',
+                            ? 'Один поток для всех. Точки доступа Wi-Fi могут ограничивать скорость multicast.'
+                            : 'Рекомендуется для телефона по Wi-Fi. Отдельный поток на каждый IP.',
                       ),
                       onChanged: locked
                           ? null
@@ -776,7 +808,9 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                               (s) => DropdownMenuItem(
                                 value: s,
                                 child: Text(
-                                  s.name,
+                                  s.type == SourceType.Window
+                                      ? 'Окно · ${s.name}'
+                                      : 'Монитор · ${s.name}',
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
@@ -786,7 +820,7 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                             ? null
                             : (s) => setState(() => source = s),
                         decoration: const InputDecoration(
-                          labelText: 'Источник трансляции',
+                          labelText: 'Источник изображения',
                         ),
                       ),
                     ],
@@ -826,7 +860,27 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                             ),
                     ),
                     const SizedBox(height: 16),
+                    if (local) ...[
+                      const Text('Профиль для телефона'),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          _profileButton(1080, 120, 35),
+                          _profileButton(1080, 60, 20),
+                          _profileButton(720, 60, 12),
+                        ],
+                      ),
+                      if (captureFps > 60)
+                        Text(
+                          source?.type == SourceType.Window
+                              ? 'Для стабильных 120 FPS лучше выбрать монитор DXGI. Частота захвата окна зависит от Windows.'
+                              : 'Для 120 FPS нужны источник и дисплей 120 Гц и аппаратное декодирование H.264 на телефоне.',
+                        ),
+                      const SizedBox(height: 16),
+                    ],
                     Wrap(
+                      key: ValueKey('profile-$height-$captureFps-$bitrate'),
                       spacing: 12,
                       runSpacing: 12,
                       children: [
@@ -838,8 +892,8 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                         ),
                         _choice<int>(
                           'Частота, FPS',
-                          fps,
-                          captureFrameRates,
+                          captureFps,
+                          local ? lanFrameRates : captureFrameRates,
                           (v) => fps = v,
                         ),
                         _choice<int>(
@@ -1045,6 +1099,7 @@ class _StreamVideo extends StatelessWidget {
       return Video(
         controller: controller,
         controls: NoVideoControls,
+        resumeUponEnteringForegroundMode: true,
         fit: BoxFit.contain,
       );
     }

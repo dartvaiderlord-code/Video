@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'playout.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'playback_options.dart';
@@ -15,7 +17,8 @@ class AbordagePlayback {
     controller = VideoController(
       player,
       configuration: VideoControllerConfiguration(
-        hwdec: 'auto-safe',
+        // Android's auto-safe list can exclude the zero-copy H.264 path.
+        hwdec: Platform.isAndroid ? 'mediacodec' : 'auto-safe',
         enableHardwareAcceleration: true,
       ),
     );
@@ -27,9 +30,14 @@ class AbordagePlayback {
   Timer? _firstFrame;
   bool _stopped = false, _rendered = false;
   String lastError = '';
+  final _watchdog = PlaybackWatchdog();
+  int get restarts => _watchdog.restarts;
+  late int _port;
+  bool _opened = false;
   final _statsClock = Stopwatch()..start();
   int _previousDrops = 0, _previousStatsUs = 0;
   Future<void> open(int port, void Function(String) onFailure) async {
+    _port = port;
     _errors = player.stream.error.listen(_rememberError);
     _logs = player.stream.log.listen((entry) {
       if (['fatal', 'error', 'warn'].contains(entry.level) &&
@@ -56,7 +64,46 @@ class AbordagePlayback {
     for (final option in abordagePlaybackOptions.entries) {
       await native.setProperty(option.key, option.value);
     }
+    if (_stopped) return;
     await player.open(Media(abordagePlaybackUrl(port)));
+    _opened = true;
+  }
+
+  Future<bool> recoverIfStalled(
+    Map<String, String> stats,
+    int bytes, {
+    required void Function() resync,
+    required bool muted,
+  }) async {
+    if (_stopped || !_opened) return false;
+    final now = _statsClock.elapsedMilliseconds;
+    // libmpv uses the video clock for time-pos while a video track is active.
+    final pts = stats['vo-configured'] == 'yes' && player.state.width != null
+        ? double.tryParse(stats['time-pos'] ?? '')
+        : null;
+    if (!_watchdog.stalled(now: now, pts: pts, bytes: bytes)) return false;
+    if (_watchdog.exhausted) {
+      throw StateError(
+        'Декодер не восстановился. Попробуйте Unicast, 60 FPS или меньший битрейт. $lastError',
+      );
+    }
+    _watchdog.restarted(now);
+    _firstFrame?.cancel();
+    // Reopen only the local player. Keep the WSS room, stream keys and chat.
+    await player.stop();
+    if (_stopped) return false;
+    if (Platform.isAndroid && (restarts >= 2 || !_rendered)) {
+      await (player.platform as NativePlayer).setProperty(
+        'hwdec',
+        'mediacodec-copy',
+      );
+    }
+    if (_stopped) return false;
+    resync();
+    if (muted) await player.setVolume(0);
+    if (_stopped) return false;
+    await player.open(Media(abordagePlaybackUrl(_port)));
+    return true;
   }
 
   void _rememberError(String error) {
@@ -74,10 +121,8 @@ class AbordagePlayback {
       'decoder-frame-drop-count',
       'frame-drop-count',
       'hwdec-current',
-      'video-codec',
-      'video-dec-params',
-      'avsync',
-      'video-pts',
+      'vo-configured',
+      'time-pos',
     ]) {
       try {
         result[name] = await native.getProperty(name);

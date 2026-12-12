@@ -110,9 +110,9 @@ class TavernSession extends ChangeNotifier {
       throw const FormatException('Трансляция доступна в Windows-клиенте.');
     }
     validateRoomCode(code);
-    if (profile.fps > 60 && !source.id.startsWith('dxgi:')) {
+    if (profile.fps > 120 && !source.id.startsWith('dxgi:')) {
       throw const FormatException(
-        'Для высокой частоты выберите монитор с пометкой Абордаж. Захват отдельного окна доступен до 60 FPS.',
+        'Для высокой частоты выберите монитор с пометкой Абордаж. Захват отдельного окна доступен до 120 FPS.',
       );
     }
     await stop();
@@ -398,7 +398,10 @@ class TavernSession extends ChangeNotifier {
         }
       case 'abordage-nack':
         if (hosting && _abordageRoom) {
-          _aboTransport?.retransmit(List<int>.from(msg['blocks'] as List));
+          _aboTransport?.retransmit(
+            List<int>.from(msg['blocks'] as List),
+            viewer: _lanRoom == null ? null : msg['viewer'] as String?,
+          );
         }
       case 'viewer-joined':
         if (_abordageRoom) {
@@ -538,9 +541,9 @@ class TavernSession extends ChangeNotifier {
         group: credentials['group'] as String?,
         receiveOn: route.receiveOn,
       );
-      if (_lan!.group != null && Platform.isAndroid) {
+      if (Platform.isAndroid) {
         _wifiLocked = true;
-        await _wifi.invokeMethod<void>('acquire');
+        await _wifi.invokeMethod<void>('acquire', _lan!.group != null);
         if (epoch != _epoch) return;
       }
     }
@@ -608,6 +611,7 @@ class TavernSession extends ChangeNotifier {
   }
 
   bool _readingMediaStats = false;
+  bool inBackground = false;
   Future<void> _abordageStats(int epoch) async {
     if (_readingMediaStats) return;
     _readingMediaStats = true;
@@ -621,14 +625,44 @@ class TavernSession extends ChangeNotifier {
         _lastMediaMicros = micros;
       }
       final mbps = _mediaMbps, encodedFps = _aboEncoder?.encodingFps ?? 0;
-      final decode = await _aboPlayback?.stats();
+      final playback = _aboPlayback;
+      final decode = await playback?.stats();
       if (epoch != _epoch) return;
+      if (_lan != null &&
+          !hosting &&
+          !inBackground &&
+          playback != null &&
+          decode != null) {
+        try {
+          final restarted = await playback
+              .recoverIfStalled(
+                decode,
+                bytes,
+                muted: playbackMuted,
+                resync: () => _aboTransport?.waitForKeyframe(),
+              )
+              .timeout(const Duration(seconds: 8));
+          if (epoch != _epoch) return;
+          if (restarted) {
+            status = '${_lan!.label} · перезапуск видео №${playback.restarts}';
+          } else if (playback.restarts > 0 &&
+              decode['vo-configured'] == 'yes') {
+            status = '${_lan!.label} · вы на борту.';
+          }
+        } catch (error) {
+          if (epoch == _epoch) {
+            await stop('Восстановление видео не удалось. $error');
+          }
+          return;
+        }
+      }
       metrics =
           '${_lan?.label ?? 'Абордаж/1'} · UDP + FEC · $viewers зрителей\n'
           'Цель: ${_profile.width}×${_profile.height} · ${_profile.fps} FPS · ${_profile.mbps} Мбит/с\n'
           '${hosting ? 'Отправка' : 'Приём'}: ${mbps.toStringAsFixed(1)} Мбит/с'
           '${hosting ? ' · кодирование ${encodedFps.toStringAsFixed(1)} FPS · ${_aboEncoder?.selected ?? '—'} · ${_aboEncoder?.processingPath ?? ''}' : ''}\n'
           '${decode == null ? '' : 'Декодер: ${decode['size']} · ${decode['decoder']} · оценка FPS потока ${decode['stream-fps']}\nПропуски: декодер ${decode['decoder-frame-drop-count']} · вывод ${decode['frame-drop-count']} (за секунду ${decode['output-drops-per-second']})\n'}'
+          '${!hosting && _lan != null ? "Восстановлений видео ${playback?.restarts ?? 0} · повторная синхронизация ${_transportStats['resyncs'] ?? 0}\n" : ""}'
           'FEC восстановлено ${_transportStats['recovered'] ?? 0} · потерь ${_transportStats['lost'] ?? 0} · очередь ${_transportStats['dropped'] ?? 0} · send ${_transportStats['sendFailures'] ?? 0}\n'
           'UDP повторов ${_transportStats['sendBlocked'] ?? 0} · '
           'очередь ${_transportStats['sendQueueBytes'] ?? 0} Б · '

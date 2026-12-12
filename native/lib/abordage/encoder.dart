@@ -37,15 +37,12 @@ List<EncoderAttempt> encoderAttempts(
       : [profile.codec];
   return [
     for (final encoder in candidates) ...[
-      if (profile.codec == 'auto')
-        EncoderAttempt(encoder, CaptureProcessing.compatible),
       if (source.startsWith('dxgi:') &&
           sourceWidth == profile.width &&
           sourceHeight == profile.height &&
           ['h264_nvenc', 'h264_amf'].contains(encoder))
         EncoderAttempt(encoder, CaptureProcessing.directGpu),
-      if (profile.codec != 'auto')
-        EncoderAttempt(encoder, CaptureProcessing.compatible),
+      EncoderAttempt(encoder, CaptureProcessing.compatible),
     ],
   ];
 }
@@ -86,7 +83,9 @@ List<String> encoderArguments(
       'scale=${p.width}:${p.height}:flags=fast_bilinear,format=nv12';
   final filter = screen
       ? 'ddagrab=output_idx=${output[1]}:framerate=${p.fps}:dup_frames=1:draw_mouse=1${direct ? '' : ',hwdownload,format=bgra,$conversion'}'
-      : conversion;
+      : 'scale=${p.width}:${p.height}:force_original_aspect_ratio=decrease:'
+            'force_divisible_by=2:flags=fast_bilinear,pad=${p.width}:${p.height}:'
+            '(ow-iw)/2:(oh-ih)/2,setsar=1,format=nv12';
   return [
     '-hide_banner',
     '-loglevel',
@@ -110,6 +109,10 @@ List<String> encoderArguments(
       'hwnd=$source',
     ],
     if (audioPort != null) ...[
+      // Timestamp the PCM stream on arrival. Counting samples alone falls
+      // behind the screen clock when Windows coalesces audio timer ticks.
+      '-use_wallclock_as_timestamps',
+      '1',
       '-analyzeduration',
       '0',
       '-probesize',
@@ -121,7 +124,7 @@ List<String> encoderArguments(
       '-ac',
       '2',
       '-i',
-      'udp://127.0.0.1:$audioPort?localaddr=127.0.0.1&fifo_size=64&overrun_nonfatal=1',
+      'udp://127.0.0.1:$audioPort?localaddr=127.0.0.1&fifo_size=256&overrun_nonfatal=1',
     ],
     '-map',
     '0:v:0',
@@ -145,7 +148,7 @@ List<String> encoderArguments(
     'expr:gte(t,n_forced*0.25)',
     if (encoder == 'h264_nvenc') ...[
       '-preset',
-      'p1',
+      p.fps <= 120 ? 'p3' : 'p1',
       '-tune',
       'ull',
       '-rc',
@@ -183,13 +186,26 @@ List<String> encoderArguments(
       '-x264-params',
       'nal-hrd=vbr:force-cfr=0',
     ],
-    '-fps_mode',
-    'passthrough',
+    // Pace the mobile profiles on an exact clock. Keep the high-rate
+    // desktop modes VFR so a slow source cannot force hundreds of copies.
+    if (p.fps <= 120) ...[
+      '-fps_mode',
+      'cfr',
+      '-r',
+      '${p.fps}',
+    ] else ...[
+      '-fps_mode',
+      'passthrough',
+    ],
     '-flags:v',
     '+global_header',
     '-bsf:v',
     'dump_extra=freq=keyframe',
     if (audioPort != null) ...[
+      '-af',
+      'aresample=48000:async=1000:min_hard_comp=0.080:first_pts=0',
+      '-max_interleave_delta',
+      '80000',
       '-c:a',
       'aac',
       '-ar',

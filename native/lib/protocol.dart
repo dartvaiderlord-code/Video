@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+const lanFrameRates = [30, 60, 90, 120];
 const captureFrameRates = [
   30,
   60,

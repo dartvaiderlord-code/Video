@@ -17,21 +17,13 @@ Uint8List unhex(String text) {
 
 class ReplayWindow {
   int high = -1;
-  BigInt bits = BigInt.zero;
+  // An exact sequence per slot avoids allocating a 256-bit BigInt on
+  // every received datagram. Sequence rollover already requires rekeying.
+  final _seen = Int64List(256)..fillRange(0, 256, -1);
   bool accept(int seq) {
-    if (seq > high) {
-      final jump = seq - high;
-      bits = jump >= 256
-          ? BigInt.one
-          : ((bits << jump) | BigInt.one) & ((BigInt.one << 256) - BigInt.one);
-      high = seq;
-      return true;
-    }
-    final delta = high - seq;
-    if (delta >= 256 || (bits & (BigInt.one << delta)) != BigInt.zero) {
-      return false;
-    }
-    bits |= BigInt.one << delta;
+    if (seq < 0 || seq <= high - 256 || _seen[seq & 255] == seq) return false;
+    if (seq > high) high = seq;
+    _seen[seq & 255] = seq;
     return true;
   }
 }
@@ -62,6 +54,7 @@ class WirePacket {
     for (var i = 0; i < 8; i++) {
       mismatch |= bytes[8 + i] ^ id[i];
     }
+    if (mismatch != 0) return null;
     final mac = hash.Hmac(
       hash.sha256,
       key,
@@ -280,6 +273,8 @@ class ReadyBlock {
 
 /// A bounded reorder window. Never wait indefinitely for an old screen frame.
 class BlockAssembler {
+  BlockAssembler({this.maxWaitMs = 120});
+  final int maxWaitMs;
   final _groups = <int, _Group>{};
   int _last = 0;
   int recovered = 0, lost = 0;
@@ -291,11 +286,14 @@ class BlockAssembler {
         .map((g) => g.created)
         .reduce((a, b) => a < b ? a : b);
     final out = <int>[];
-    for (var id = _last + 1; id <= highest && out.length < 4; id++) {
+    // A long dropout can leave a huge gap in block numbers. Only recent
+    // blocks can still exist in the publisher's retransmission cache.
+    final first = highest - _last > 128 ? highest - 127 : _last + 1;
+    for (var id = first; id <= highest && out.length < 4; id++) {
       final g = _groups[id];
       if (g != null && g.shards.length >= g.count) continue;
       final age = now - (g?.created ?? firstCreated);
-      if (age < 8 || age >= 120 || now - (_requested[id] ?? -100) < 35) {
+      if (age < 8 || age >= maxWaitMs || now - (_requested[id] ?? -100) < 24) {
         continue;
       }
       _requested[id] = now;
@@ -318,10 +316,18 @@ class BlockAssembler {
         g.timestamp != p.timestamp) {
       return;
     }
-    g.shards.putIfAbsent(p.index, () => Uint8List.fromList(p.payload));
+    g.shards.putIfAbsent(p.index, () => p.payload);
   }
 
   List<ReadyBlock> drain(int now) {
+    if (_groups.isEmpty) return const [];
+    final first = _groups[_last + 1];
+    if (first != null &&
+        first.shards.length < first.count &&
+        now - first.created < maxWaitMs &&
+        _groups.length < 120) {
+      return const [];
+    }
     final out = <ReadyBlock>[];
     for (final id in (_groups.keys.toList()..sort())) {
       if (id <= _last) {
@@ -329,13 +335,19 @@ class BlockAssembler {
         continue;
       }
       final g = _groups[id]!;
-      if (id > _last + 1 && now - g.created < 120 && _groups.length < 120) {
+      if (id > _last + 1 &&
+          now - g.created < maxWaitMs &&
+          _groups.length < 120) {
         break;
       }
       final lackedData =
           g.shards.keys.where((i) => i < g.count).length < g.count;
       final bytes = g.finish();
-      if (bytes == null && now - g.created < 120 && _groups.length < 120) break;
+      if (bytes == null &&
+          now - g.created < maxWaitMs &&
+          _groups.length < 120) {
+        break;
+      }
       if (id > _last + 1) lost += id - _last - 1;
       _last = id;
       _requested.removeWhere((number, _) => number <= id);

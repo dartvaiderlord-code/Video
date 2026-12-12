@@ -126,8 +126,10 @@ void main() {
       viewer.send({
         'type': 'abordage-nack',
         'blocks': [42],
+        'viewer': '192.168.42.2',
       });
       expect((await nack.future)['blocks'], [42]);
+      expect((await nack.future)['viewer'], '127.0.0.1');
       await viewer.close();
       await left.future.timeout(const Duration(seconds: 3));
       expect(audience.last, isEmpty);

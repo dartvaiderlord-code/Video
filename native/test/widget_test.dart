@@ -9,7 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets(
-    'captain defaults to LAN multicast and can choose unicast or a server',
+    'captain defaults to unicast 1080p120 and can switch profiles and multicast',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       await tester.binding.setSurfaceSize(const Size(1152, 880));
@@ -18,12 +18,34 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Адрес сервера'), findsNothing);
       expect(find.text('Сертификат сервера'), findsNothing);
-      expect(find.text('239.255.42.99'), findsOneWidget);
       expect(find.text('3480'), findsOneWidget);
-      await tester.tap(find.text('Multicast'));
-      await tester.pumpAndSettle();
       expect(find.text('Unicast'), findsOneWidget);
       expect(find.text('Multicast-группа'), findsNothing);
+      expect(
+        tester
+            .widget<ChoiceChip>(
+              find.widgetWithText(ChoiceChip, '1080p · 120 FPS'),
+            )
+            .selected,
+        isTrue,
+      );
+      await tester.ensureVisible(find.text('1080p · 60 FPS'));
+      await tester.tap(find.text('1080p · 60 FPS'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<DropdownButtonFormField<int>>(
+              find.byKey(ValueKey('Частота, FPS:${lanFrameRates.join(',')}')),
+            )
+            .initialValue,
+        60,
+      );
+      await tester.ensureVisible(find.text('Unicast'));
+      await tester.tap(find.text('Unicast'));
+      await tester.pumpAndSettle();
+      expect(find.text('Multicast'), findsOneWidget);
+      expect(find.text('239.255.42.99'), findsOneWidget);
+      await tester.ensureVisible(find.text('Сервер'));
       await tester.tap(find.text('Сервер'));
       await tester.pumpAndSettle();
       expect(find.text('Адрес сервера'), findsOneWidget);
@@ -45,6 +67,8 @@ void main() {
       }),
     });
     await tester.pumpWidget(const TavernApp(initialHostMode: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сервер'));
     await tester.pumpAndSettle();
     final fpsKey = ValueKey('Частота, FPS:${captureFrameRates.join(',')}');
     expect(
@@ -111,6 +135,8 @@ void main() {
       const encoderKey = ValueKey(
         'Кодировщик:auto,h264_nvenc,h264_amf,h264_qsv,libx264',
       );
+      await tester.tap(find.text('Сервер'));
+      await tester.pumpAndSettle();
       final fpsKey = ValueKey('Частота, FPS:${captureFrameRates.join(',')}');
       await tester.ensureVisible(find.byKey(encoderKey));
       await tester.tap(find.byKey(encoderKey));

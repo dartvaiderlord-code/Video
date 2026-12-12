@@ -295,7 +295,13 @@ class LanRoom {
         final blocks = msg['blocks'] as List;
         if (blocks.length <= 4 &&
             blocks.every((b) => b is int && b > 0 && b <= 0xffffffff)) {
-          _deliver('host', {'type': 'abordage-nack', 'blocks': blocks});
+          // A repair goes directly to the requesting WSS peer. Never use
+          // an address supplied by the viewer in its message.
+          _deliver('host', {
+            'type': 'abordage-nack',
+            'blocks': blocks,
+            'viewer': member.address,
+          });
         }
     }
   }

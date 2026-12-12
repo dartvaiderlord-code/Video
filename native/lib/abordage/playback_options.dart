@@ -4,8 +4,8 @@ const abordagePlaybackOptions = <String, String>{
   // unsafe in a playlist, even though this URL is generated on loopback only.
   'load-unsafe-playlists': 'yes',
   'cache': 'no',
-  'demuxer-readahead-secs': '0',
-  'demuxer-max-bytes': '1048576',
+  'demuxer-readahead-secs': '0.08',
+  'demuxer-max-bytes': '2097152',
   'demuxer-lavf-probesize': '32768',
   'demuxer-lavf-analyzeduration': '0.5',
   'demuxer-lavf-o': 'fflags=+nobuffer',
@@ -13,7 +13,7 @@ const abordagePlaybackOptions = <String, String>{
   'vd-lavc-o': 'flags=+low_delay',
   'video-sync': 'audio',
   'framedrop': 'vo',
-  'audio-buffer': '0.02',
+  'audio-buffer': '0.06',
 };
 
 String abordagePlaybackUrl(int port) =>

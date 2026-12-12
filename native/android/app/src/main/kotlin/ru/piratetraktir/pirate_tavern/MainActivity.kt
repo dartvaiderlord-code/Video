@@ -10,6 +10,7 @@ import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 
 class MainActivity : FlutterActivity() {
+    private var performance: WifiManager.WifiLock? = null
     private var multicast: WifiManager.MulticastLock? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -19,7 +20,14 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "acquire" -> {
                         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                        if (multicast == null && wifi != null) {
+                        if (wifi != null && performance == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            @Suppress("DEPRECATION")
+                            performance = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "PirateTavern:Video").apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                        }
+                        if (call.arguments == true && multicast == null && wifi != null) {
                             multicast = wifi.createMulticastLock("PirateTavern:LAN").apply {
                                 setReferenceCounted(false)
                                 acquire()
@@ -36,6 +44,8 @@ class MainActivity : FlutterActivity() {
     private fun releaseMulticast() {
         multicast?.let { if (it.isHeld) it.release() }
         multicast = null
+        performance?.let { if (it.isHeld) it.release() }
+        performance = null
     }
 
     override fun onDestroy() {
