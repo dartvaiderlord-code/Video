@@ -1,6 +1,11 @@
 name: Native Windows and Android
 on:
   workflow_dispatch:
+    inputs:
+      stage_lan:
+        description: 'Stage a draft LAN release with the tested binaries'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: ['native/**', 'server.js', 'abordage.js', 'scripts/abordage*', '.github/workflows/native.yml']
@@ -41,6 +46,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Ensure unzip is available for the Flutter SDK
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+          }
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.38.5'
@@ -218,3 +230,36 @@ jobs:
         with:
           name: Abordage-Regression
           path: native/build/abordage-benchmark/*.log
+
+  stage-lan:
+    if: github.event_name == 'workflow_dispatch' && inputs.stage_lan && github.ref == 'refs/heads/lan-multicast'
+    needs: [native, media-regression, abordage-regression]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify and stage the exact Windows and Android archives from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" > artifacts.json
+          for name in Pirate-Tavern-Windows-x64 Pirate-Tavern-Android-APK; do
+            artifact=$(jq -er --arg name "$name" '.artifacts[] | select(.name == $name and .expired == false)' artifacts.json)
+            id=$(jq -r .id <<< "$artifact")
+            gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$name.zip"
+            echo "$(jq -r '.digest | sub("^sha256:"; "")' <<< "$artifact")  $name.zip" >> SHA256SUMS
+            unzip -tq "$name.zip"
+          done
+          sha256sum -c SHA256SUMS
+          unzip -Z1 Pirate-Tavern-Windows-x64.zip > windows-files
+          for file in pirate_tavern.exe abordage_crypto.dll libmpv-2.dll ffmpeg/bin/ffmpeg.exe ffmpeg/DISTRIBUTION-NOTICE.txt; do
+            grep -Fx "$file" windows-files
+          done
+          unzip -p Pirate-Tavern-Android-APK.zip app-release.apk > app-release.apk
+          unzip -tq app-release.apk
+          sha256sum app-release.apk >> SHA256SUMS
+          gh release create 2.2.0-lan --draft --target "$GITHUB_SHA" --title 'Пиратский трактир 2.2.0 LAN' \
+            --notes "Сборка $GITHUB_SHA" Pirate-Tavern-*.zip app-release.apk SHA256SUMS
