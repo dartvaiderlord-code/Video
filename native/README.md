@@ -83,8 +83,15 @@ sh tool/test_abordage.sh
 Для длительной проверки LAN на Linux подготовьте MPEG-TS с H.264 1920×1080/120 и звуком AAC, около 35 Мбит/с. Укажите в `ABORDAGE_CRYPTO_LIBRARY` абсолютный путь к собранной `libabordage_crypto.so`. Нужен FFmpeg с поддержкой `-readrate_initial_burst`. Тест повторяет файл в реальном времени через WSS и зашифрованный UDP по loopback. Он записывает полученный поток для проверки декодером. Запускайте в каталоге с достаточным свободным местом (около 1,5 ГБ на 330 секунд для одного зрителя).
 
 ```sh
-dart compile exe tool/lan_soak.dart -o build/lan-soak
-cd build
+# Выполните в native после flutter pub get. Компиляция из корня репозитория
+# позволяет запускать сетевой тест независимо от сборки плагинов Flutter.
+native_root="$PWD"
+mkdir -p build
+cc -shared -fPIC -O3 packages/abordage_crypto/src/monocypher.c packages/abordage_crypto/src/abordage_crypto.c -o build/libabordage_crypto.so
+export ABORDAGE_CRYPTO_LIBRARY="$native_root/build/libabordage_crypto.so"
+cd ..
+dart compile exe --packages="$native_root/.dart_tool/package_config.json" "$native_root/tool/lan_soak.dart" -o "$native_root/build/lan-soak"
+cd "$native_root/build"
 ./lan-soak unicast /path/to/video.ts 330
 ffmpeg -v error -xerror -i soak-unicast-0.ts -map 0:v -map 0:a -f null -
 ./lan-soak multicast /path/to/video.ts 45
