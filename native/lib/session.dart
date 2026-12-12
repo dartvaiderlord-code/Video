@@ -4,7 +4,10 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'protocol.dart';
+import 'lan.dart';
+import 'lan_room.dart';
 import 'video_quality.dart';
 import 'room_chat.dart';
 import 'certificate_trust.dart';
@@ -33,7 +36,14 @@ class TavernSession extends ChangeNotifier {
   Map<String, dynamic> _transportStats = {};
   int _lastMediaBytes = 0, _lastMediaMicros = 0;
   double _mediaMbps = 0;
-  late final chat = RoomChat((message) => _signaling?.send(message));
+  LanRoom? _lanRoom;
+  LanRoute? _lan;
+  static const _wifi = MethodChannel('pirate_tavern/multicast');
+  bool _wifiLocked = false;
+  late final chat = RoomChat((message) {
+    _lanRoom?.send(message);
+    _signaling?.send(message);
+  });
   final _peers = <String, _Peer>{};
   final _previousBytes = <String, (int, DateTime)>{};
   MediaStream? _capture;
@@ -90,6 +100,7 @@ class TavernSession extends ChangeNotifier {
     CaptureProfile profile,
     Uint8List? trustedCa, {
     String? certificatePin,
+    LanRoute? lan,
     String? audioSourceId = '0',
     bool preview = false,
     CertificateApprover? confirmCertificate,
@@ -117,6 +128,35 @@ class TavernSession extends ChangeNotifier {
       _sourceAbordage = source.id;
       _audioAbordage = audioSourceId;
       _previewAbordage = preview;
+      if (lan != null) {
+        _lan = lan;
+        chat.selfId = 'host';
+        chat.iceServers = [];
+        status = 'Открываем комнату ${lan.label}…';
+        _changed();
+        final room = LanRoom(
+          route: lan,
+          code: code,
+          profile: profile,
+          onMessage: (message) async {
+            if (epoch == _epoch) await _handle(message, epoch);
+          },
+          onAudience: (addresses) {
+            if (epoch == _epoch) _aboTransport?.setViewers(addresses);
+          },
+          onFailure: (message) {
+            if (epoch == _epoch) unawaited(stop(message));
+          },
+        );
+        _lanRoom = room;
+        await room.open();
+        if (epoch != _epoch) return;
+        await _startAbordage(room.credentials, epoch);
+        if (epoch != _epoch || !connected) return;
+        invitation = room.invite.link;
+        _changed();
+        return;
+      }
       await _connect(
         origin,
         trustedCa,
@@ -145,6 +185,7 @@ class TavernSession extends ChangeNotifier {
     RoomInvite invite,
     String code,
     Uint8List? trustedCa, {
+    String? receiveOn,
     String? certificatePin,
     CertificateApprover? confirmCertificate,
     CertificateRememberer? onCertificateRemembered,
@@ -158,6 +199,13 @@ class TavernSession extends ChangeNotifier {
     status = 'Подключаемся к капитану…';
     _changed();
     try {
+      if (invite is LanInvite) {
+        _lan = LanRoute(
+          invite.server.host,
+          invite.server.port,
+          receiveOn: receiveOn,
+        );
+      }
       await _connect(
         invite.server,
         trustedCa,
@@ -166,6 +214,7 @@ class TavernSession extends ChangeNotifier {
           'supports': ['abordage-1', 'webrtc'],
         },
         epoch,
+        lanPin: invite is LanInvite ? invite.pin : null,
         certificatePin: certificatePin,
         confirmCertificate: confirmCertificate,
         onCertificateRemembered: onCertificateRemembered,
@@ -176,6 +225,14 @@ class TavernSession extends ChangeNotifier {
   }
 
   String _failure(Object e) {
+    if (_lan != null) {
+      if (e is HandshakeException) {
+        return 'Сертификат капитана не совпал. Запросите новое приглашение LAN.';
+      }
+      if (e is SocketException || e is TimeoutException) {
+        return 'Ошибка LAN. Проверьте адаптер, TCP/UDP ${_lan!.port} и брандмауэр. $e';
+      }
+    }
     if (e is CertificateDeclinedException) return e.toString();
     if (e is HandshakeException) {
       return 'Проверка TLS не пройдена. Проверьте адрес и срок сертификата; для своего CA импортируйте root.crt и сверьте отпечаток.';
@@ -191,6 +248,7 @@ class TavernSession extends ChangeNotifier {
     Uint8List? ca,
     Map<String, dynamic> first,
     int epoch, {
+    String? lanPin,
     String? certificatePin,
     CertificateApprover? confirmCertificate,
     CertificateRememberer? onCertificateRemembered,
@@ -200,6 +258,7 @@ class TavernSession extends ChangeNotifier {
     await signaling.connect(
       origin: origin,
       trustedCa: ca,
+      lanPin: lanPin,
       certificatePin: certificatePin,
       confirmCertificate: confirmCertificate == null
           ? null
@@ -471,6 +530,20 @@ class TavernSession extends ChangeNotifier {
         codec: 'H264',
       );
     }
+    final route = _lan;
+    if (!hosting && route != null) {
+      _lan = LanRoute(
+        route.host,
+        route.port,
+        group: credentials['group'] as String?,
+        receiveOn: route.receiveOn,
+      );
+      if (_lan!.group != null && Platform.isAndroid) {
+        _wifiLocked = true;
+        await _wifi.invokeMethod<void>('acquire');
+        if (epoch != _epoch) return;
+      }
+    }
     var playbackPort = 0;
     if (!hosting || _previewAbordage) {
       playbackPort = await reserveLoopbackPort();
@@ -492,11 +565,12 @@ class TavernSession extends ChangeNotifier {
     }
     final transport = AbordageTransport();
     _aboTransport = transport;
-    status = 'Абордаж · устанавливаем UDP-связь…';
+    status = '${_lan?.label ?? 'Абордаж'} · устанавливаем UDP-связь…';
     _changed();
     final inputPort = await transport.start(
       credentials,
       host: _origin!.host,
+      lan: _lan,
       publish: hosting,
       playbackPort: playbackPort,
       onStats: (stats) {
@@ -523,7 +597,8 @@ class TavernSession extends ChangeNotifier {
     if (epoch != _epoch) return;
     busy = false;
     connected = true;
-    status = hosting ? 'Абордаж · комната открыта.' : 'Абордаж · вы на борту.';
+    final mode = _lan?.label ?? 'Абордаж';
+    status = hosting ? '$mode · комната открыта.' : '$mode · вы на борту.';
     _lastMediaMicros = (_transportStats['micros'] as int?) ?? 0;
     _lastMediaBytes = (_transportStats['bytes'] as int?) ?? 0;
     _stats = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -549,7 +624,7 @@ class TavernSession extends ChangeNotifier {
       final decode = await _aboPlayback?.stats();
       if (epoch != _epoch) return;
       metrics =
-          'Абордаж/1 · UDP + FEC · $viewers зрителей\n'
+          '${_lan?.label ?? 'Абордаж/1'} · UDP + FEC · $viewers зрителей\n'
           'Цель: ${_profile.width}×${_profile.height} · ${_profile.fps} FPS · ${_profile.mbps} Мбит/с\n'
           '${hosting ? 'Отправка' : 'Приём'}: ${mbps.toStringAsFixed(1)} Мбит/с'
           '${hosting ? ' · кодирование ${encodedFps.toStringAsFixed(1)} FPS · ${_aboEncoder?.selected ?? '—'} · ${_aboEncoder?.processingPath ?? ''}' : ''}\n'
@@ -746,6 +821,9 @@ class TavernSession extends ChangeNotifier {
     _stats?.cancel();
     final signaling = _signaling;
     _signaling = null;
+    final room = _lanRoom;
+    _lanRoom = null;
+    _lan = null;
     final peers = _peers.values.toList();
     _peers.clear();
     final aboTransport = _aboTransport,
@@ -759,6 +837,11 @@ class TavernSession extends ChangeNotifier {
     _remote = null;
     if (renderer.textureId != null) renderer.srcObject = null;
     try {
+      await releaseMedia(() => room?.close() ?? Future.value());
+      if (_wifiLocked) {
+        _wifiLocked = false;
+        await releaseMedia(() async => _wifi.invokeMethod<void>('release'));
+      }
       await releaseMedia(() => aboEncoder?.stop() ?? Future.value());
       await releaseMedia(() => aboTransport?.close() ?? Future.value());
       await releaseMedia(() => aboPlayback?.stop() ?? Future.value());

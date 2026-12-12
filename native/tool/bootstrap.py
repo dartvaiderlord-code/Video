@@ -17,7 +17,7 @@ manifest = root / 'android/app/src/main/AndroidManifest.xml'
 text = manifest.read_text(encoding='utf-8')
 text = text.replace('android:label="pirate_tavern"', 'android:label="Пиратский трактир"')
 # Microphone is requested at runtime only when joining the optional voice chat.
-for permission in ('INTERNET', 'ACCESS_NETWORK_STATE', 'MODIFY_AUDIO_SETTINGS', 'RECORD_AUDIO'):
+for permission in ('INTERNET', 'ACCESS_NETWORK_STATE', 'CHANGE_WIFI_MULTICAST_STATE', 'ACCESS_WIFI_STATE', 'MODIFY_AUDIO_SETTINGS', 'RECORD_AUDIO'):
     if f'android.permission.{permission}' not in text:
         text = text.replace('    <application', f'    <uses-permission android:name="android.permission.{permission}" />\n    <application', 1)
 if 'android:usesCleartextTraffic=' not in text:

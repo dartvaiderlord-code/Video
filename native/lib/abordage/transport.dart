@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
+import '../lan.dart';
 import 'wire.dart';
 import 'mpegts.dart';
 import 'datagram_queue.dart';
@@ -26,6 +27,7 @@ class AbordageTransport {
     required String host,
     required bool publish,
     int playbackPort = 0,
+    LanRoute? lan,
     required void Function(Map<String, dynamic>) onStats,
     required void Function(String) onFailure,
     void Function(List<int>)? onNack,
@@ -65,6 +67,7 @@ class AbordageTransport {
               'events': _events.sendPort,
               'credentials': credentials,
               'host': host,
+              'lan': lan,
               'publish': publish,
               'playbackPort': playbackPort,
             },
@@ -80,6 +83,10 @@ class AbordageTransport {
           }),
     );
     return _ready.future;
+  }
+
+  void setViewers(List<String> addresses) {
+    if (!_closed) _commands?.send({'viewers': addresses});
   }
 
   void retransmit(List<int> blocks) {
@@ -151,18 +158,26 @@ Future<void> _worker(Map<String, dynamic> config) async {
     final cipher = BlockCipher(cipherKey, prefix),
         replay = ReplayWindow(),
         assembler = BlockAssembler();
-    final addresses = await InternetAddress.lookup(
-      c['host'] as String? ?? config['host'] as String,
-      type: InternetAddressType.IPv4,
-    );
-    if (addresses.isEmpty) {
-      throw const SocketException('Не найден IPv4 медиасервера.');
+    final lan = config['lan'] as LanRoute?;
+    final publishing = config['publish'] as bool;
+    final port = lan?.port ?? c['port'] as int;
+    final InternetAddress server;
+    if (lan != null) {
+      server = InternetAddress(lan.host);
+      network = await lan.bind(publishing);
+    } else {
+      final addresses = await InternetAddress.lookup(
+        c['host'] as String? ?? config['host'] as String,
+        type: InternetAddressType.IPv4,
+      );
+      if (addresses.isEmpty) {
+        throw const SocketException('Не найден IPv4 медиасервера.');
+      }
+      server = addresses.first;
+      network = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     }
-    final server = addresses.first, port = c['port'] as int;
-    network = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     tuneUdp(network);
     final socket = network;
-    final publishing = config['publish'] as bool;
     if (publishing) {
       input = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
       tuneUdp(input);
@@ -172,11 +187,29 @@ Future<void> _worker(Map<String, dynamic> config) async {
     }
     final clock = Stopwatch()..start(), awaiting = Queue<(Uint8List, int)>();
     socket.writeEventsEnabled = false;
-    final networkWrites = DatagramSendQueue(
-      send: (packet) => socket.send(packet, server, port),
-      writeInterest: (enabled) => socket.writeEventsEnabled = enabled,
+    // Queue only once per destination. Each blocked unicast socket write
+    // retains its address, without resending data to the other viewers.
+    final targets = <String, DatagramSendQueue>{};
+    DatagramSendQueue writer(InternetAddress address) => DatagramSendQueue(
+      send: (packet) => socket.send(packet, address, port),
+      writeInterest: (enabled) {
+        // Dart disables write events after each notification.
+        if (enabled) socket.writeEventsEnabled = true;
+      },
       nowMilliseconds: () => clock.elapsedMilliseconds,
     );
+    if (lan == null) targets[server.address] = writer(server);
+    void updateViewers(List<String> viewers) {
+      if (lan == null || !publishing) return;
+      final addresses = lan.group == null || viewers.isEmpty
+          ? viewers
+          : [lan.group!];
+      targets.removeWhere((ip, _) => !addresses.contains(ip));
+      for (final address in addresses) {
+        targets.putIfAbsent(address, () => writer(InternetAddress(address)));
+      }
+    }
+
     StreamSubscription<RawSocketEvent>? outputEvents;
     late final DatagramSendQueue? playbackWrites;
     playbackWrites = output == null
@@ -203,11 +236,9 @@ Future<void> _worker(Map<String, dynamic> config) async {
             nowMilliseconds: () => clock.elapsedMilliseconds,
           );
     void sendNetwork(Uint8List packet) {
-      if (networkWrites.queuedBytes == 0 &&
-          socket.send(packet, server, port) == packet.length) {
-        return;
+      for (final target in targets.values) {
+        target.add(packet);
       }
-      networkWrites.add(packet);
     }
 
     void sendPlayback(Uint8List packet) {
@@ -275,6 +306,9 @@ Future<void> _worker(Map<String, dynamic> config) async {
       if (command == 'stop') {
         if (!stopped.isCompleted) stopped.complete();
         return;
+      }
+      if (command is Map && command['viewers'] is List) {
+        updateViewers(List<String>.from(command['viewers'] as List));
       }
       if (command is Map && command['blocks'] is List) {
         for (final id in (command['blocks'] as List).take(4)) {
@@ -381,23 +415,39 @@ Future<void> _worker(Map<String, dynamic> config) async {
     }
 
     network.listen((event) {
-      if (event == RawSocketEvent.write && alive) networkWrites.flush();
+      if (event == RawSocketEvent.write && alive) {
+        for (final target in targets.values) {
+          target.flush();
+        }
+      }
       if (event != RawSocketEvent.read || !alive) return;
       final d = socket.receive();
       if (d == null) return;
-      if (d.address.address != server.address || d.port != port) return;
+      if (d.address.address != server.address ||
+          (lan == null ? d.port != port : publishing)) {
+        return;
+      }
       final p = WirePacket.parse(d.data, id, key);
       if (p == null) {
         authFailures++;
         return;
       }
-      if ((p.kind == 2 || p.kind == 5) && pendingControls.remove(p.sequence)) {
+      if (lan == null &&
+          (p.kind == 2 || p.kind == 5) &&
+          pendingControls.remove(p.sequence)) {
         lastAck = clock.elapsedMilliseconds;
         if (!ready) {
           ready = true;
           events.send({'type': 'ready', 'port': input?.port ?? 0});
         }
       } else if (!publishing && p.kind == 3 && replay.accept(p.sequence)) {
+        if (lan != null) {
+          lastAck = clock.elapsedMilliseconds;
+          if (!ready) {
+            ready = true;
+            events.send({'type': 'ready', 'port': 0});
+          }
+        }
         packets++;
         assembler.add(p, clock.elapsedMilliseconds);
       }
@@ -444,13 +494,19 @@ Future<void> _worker(Map<String, dynamic> config) async {
     );
     timers.add(
       Timer.periodic(const Duration(seconds: 1), (_) {
-        if (clock.elapsedMilliseconds - lastAck > 8000) {
-          fail('UDP-порт $port недоступен. Откройте его на сервере.');
+        if ((lan == null || !publishing) &&
+            clock.elapsedMilliseconds - lastAck > 8000) {
+          fail(
+            lan == null
+                ? 'UDP-порт $port недоступен. Откройте его на сервере.'
+                : 'Нет потока ${lan.label}. Проверьте адаптер и UDP $port на стороне зрителя.'
+                      '${lan.group == null ? "" : " Если сеть блокирует multicast, выберите Unicast у капитана."}',
+          );
           alive = false;
           commands.sendPort.send('stop');
           return;
         }
-        sendControl(ready ? 4 : 1);
+        if (lan == null) sendControl(ready ? 4 : 1);
         events.send({
           'type': 'stats',
           'bytes': bytes,
@@ -460,9 +516,12 @@ Future<void> _worker(Map<String, dynamic> config) async {
           'recovered': assembler.recovered,
           'lost': assembler.lost,
           'authFailures': authFailures,
-          'sendFailures': networkWrites.dropped,
-          'sendBlocked': networkWrites.blocked,
-          'sendQueueBytes': networkWrites.queuedBytes,
+          'sendFailures': targets.values.fold<int>(0, (n, q) => n + q.dropped),
+          'sendBlocked': targets.values.fold<int>(0, (n, q) => n + q.blocked),
+          'sendQueueBytes': targets.values.fold<int>(
+            0,
+            (n, q) => n + q.queuedBytes,
+          ),
           'playbackDrops': playbackWrites?.dropped ?? 0,
           'playbackBlocked': playbackWrites?.blocked ?? 0,
           'playbackQueueBytes': playbackWrites?.queuedBytes ?? 0,
@@ -471,7 +530,11 @@ Future<void> _worker(Map<String, dynamic> config) async {
         });
       }),
     );
-    sendControl(1);
+    if (lan == null) {
+      sendControl(1);
+    } else if (publishing) {
+      events.send({'type': 'ready', 'port': input!.port});
+    }
     await stopped.future;
   } catch (e) {
     fail(e);

@@ -8,6 +8,31 @@ import 'package:pirate_tavern/protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets(
+    'captain defaults to LAN multicast and can choose unicast or a server',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.binding.setSurfaceSize(const Size(1152, 880));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(const TavernApp(initialHostMode: true));
+      await tester.pumpAndSettle();
+      expect(find.text('Адрес сервера'), findsNothing);
+      expect(find.text('Сертификат сервера'), findsNothing);
+      expect(find.text('239.255.42.99'), findsOneWidget);
+      expect(find.text('3480'), findsOneWidget);
+      await tester.tap(find.text('Multicast'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unicast'), findsOneWidget);
+      expect(find.text('Multicast-группа'), findsNothing);
+      await tester.tap(find.text('Сервер'));
+      await tester.pumpAndSettle();
+      expect(find.text('Адрес сервера'), findsOneWidget);
+      expect(find.text('Сертификат сервера'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+  );
   testWidgets('restores the chosen CPU 480 FPS 50 Mbps capture settings', (
     tester,
   ) async {
@@ -131,6 +156,7 @@ void main() {
         find.widgetWithText(TextField, 'Полная ссылка приглашения'),
         '$first/#room=${'a' * 24}&token=${'b' * 48}',
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Сертификат сервера'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Сбросить доверие'));

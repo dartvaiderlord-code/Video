@@ -1,11 +1,48 @@
 package ru.piratetraktir.pirate_tavern
 
+import android.content.Context
+import android.net.wifi.WifiManager
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 
 class MainActivity : FlutterActivity() {
+    private var multicast: WifiManager.MulticastLock? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pirate_tavern/multicast")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquire" -> {
+                        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                        if (multicast == null && wifi != null) {
+                            multicast = wifi.createMulticastLock("PirateTavern:LAN").apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                        }
+                    }
+                    "release" -> releaseMulticast()
+                    else -> return@setMethodCallHandler result.notImplemented()
+                }
+                result.success(null)
+            }
+    }
+
+    private fun releaseMulticast() {
+        multicast?.let { if (it.isHeld) it.release() }
+        multicast = null
+    }
+
+    override fun onDestroy() {
+        releaseMulticast()
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

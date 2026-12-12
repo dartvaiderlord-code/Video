@@ -10,6 +10,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'protocol.dart';
+import 'lan.dart';
 import 'certificate_trust.dart';
 import 'certificate_dialog.dart';
 import 'session.dart';
@@ -62,6 +63,14 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
   final session = TavernSession();
   final server = TextEditingController();
   final invite = TextEditingController();
+  final group = TextEditingController(text: defaultLanGroup);
+  final port = TextEditingController(text: '$defaultLanPort');
+  bool local = true, multicast = true;
+  Map<String, String> adapters = {};
+  String? sendOn, receiveOn;
+  bool get lanMode => hostMode
+      ? local
+      : !invite.text.trim().toLowerCase().startsWith('https://');
   final code = TextEditingController();
   late bool hostMode =
       widget.initialHostMode ??
@@ -85,10 +94,25 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
     session.addListener(_update);
     session.chat.addListener(_update);
     unawaited(_load());
+    unawaited(_refreshAdapters());
   }
 
   void _update() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _refreshAdapters() async {
+    try {
+      final addresses = await lanInterfaces();
+      if (!mounted || locked) return;
+      setState(() {
+        adapters = addresses;
+        if (!addresses.containsKey(sendOn)) sendOn = addresses.keys.firstOrNull;
+        if (!addresses.containsKey(receiveOn)) receiveOn = null;
+      });
+    } catch (_) {
+      _message('Не удалось получить список сетевых адаптеров.');
+    }
   }
 
   Future<void> _load() async {
@@ -288,15 +312,31 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
   Future<void> _start() async {
     setState(() => working = true);
     try {
-      final endpoint = _endpoint();
+      final route = hostMode && local
+          ? LanRoute(
+              sendOn ?? '',
+              lanPort(int.tryParse(port.text.trim())),
+              group: multicast ? group.text.trim() : null,
+            )
+          : null;
+      final invitation = hostMode
+          ? null
+          : lanMode
+          ? LanInvite.parse(invite.text)
+          : RoomInvite.parse(invite.text);
+      final endpoint = route != null
+          ? Uri(scheme: 'https', host: route.host, port: route.port)
+          : invitation?.server ?? serverOrigin(server.text);
       validateRoomCode(code.text);
       if (hostMode && source == null) {
         throw const FormatException('Выберите экран или окно.');
       }
-      await (await SharedPreferences.getInstance()).setString(
-        'server',
-        endpoint.origin,
-      );
+      if (!lanMode) {
+        await (await SharedPreferences.getInstance()).setString(
+          'server',
+          endpoint.origin,
+        );
+      }
       if (hostMode) {
         await (await SharedPreferences.getInstance()).setString(
           'captureSettings',
@@ -319,7 +359,8 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
             keepResolution: keepResolution,
             fullQuality: fullQuality,
           ),
-          _ca(endpoint),
+          local ? null : _ca(endpoint),
+          lan: route,
           audioSourceId: audioSourceId,
           preview: preview,
           certificatePin: certificatePins[endpoint.origin],
@@ -328,9 +369,10 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
         );
       } else {
         await session.watch(
-          RoomInvite.parse(invite.text),
+          invitation!,
           code.text,
-          _ca(endpoint),
+          lanMode ? null : _ca(endpoint),
+          receiveOn: receiveOn,
           certificatePin: certificatePins[endpoint.origin],
           confirmCertificate: _confirmCertificate,
           onCertificateRemembered: _rememberCertificate,
@@ -357,6 +399,8 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
     unawaited(session.shutdown());
     server.dispose();
     invite.dispose();
+    group.dispose();
+    port.dispose();
     code.dispose();
     super.dispose();
   }
@@ -393,6 +437,50 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
             },
     ),
   );
+
+  Widget _adapter() {
+    final value = hostMode ? sendOn : receiveOn;
+    return Row(
+      children: [
+        Expanded(
+          child: DropdownButtonFormField<String>(
+            key: ValueKey('adapter-$hostMode-$value'),
+            isExpanded: true,
+            initialValue: value ?? (hostMode ? null : ''),
+            decoration: InputDecoration(
+              labelText: hostMode
+                  ? 'Сетевой адаптер капитана'
+                  : 'Адаптер для multicast',
+              hintText: 'Нет локального IPv4',
+            ),
+            items: [
+              if (!hostMode)
+                const DropdownMenuItem(value: '', child: Text('Автоматически')),
+              for (final entry in adapters.entries)
+                DropdownMenuItem(
+                  value: entry.key,
+                  child: Text(entry.value, overflow: TextOverflow.ellipsis),
+                ),
+            ],
+            onChanged: locked
+                ? null
+                : (ip) => setState(() {
+                    if (hostMode) {
+                      sendOn = ip;
+                    } else {
+                      receiveOn = ip == '' ? null : ip;
+                    }
+                  }),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Обновить адаптеры',
+          onPressed: locked ? null : _refreshAdapters,
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    );
+  }
 
   Widget _sessionStatus() {
     if (!session.busy &&
@@ -541,20 +629,88 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 20),
                   ],
-                  TextField(
-                    controller: hostMode ? server : invite,
-                    enabled: !locked,
-                    keyboardType: TextInputType.url,
-                    autocorrect: false,
-                    decoration: InputDecoration(
-                      labelText: hostMode
-                          ? 'Адрес сервера'
-                          : 'Полная ссылка приглашения',
-                      hintText: hostMode
-                          ? 'https://ваш-сервер:8443'
-                          : 'https://…/#room=…&token=…',
+                  if (hostMode) ...[
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment(
+                          value: true,
+                          label: Text('Локальная сеть'),
+                          icon: Icon(Icons.lan_outlined),
+                        ),
+                        ButtonSegment(
+                          value: false,
+                          label: Text('Сервер'),
+                          icon: Icon(Icons.cloud_outlined),
+                        ),
+                      ],
+                      selected: {local},
+                      onSelectionChanged: locked
+                          ? null
+                          : (v) => setState(() => local = v.first),
                     ),
-                  ),
+                    const SizedBox(height: 16),
+                  ],
+                  if (hostMode && local) ...[
+                    _adapter(),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: multicast,
+                      title: Text(multicast ? 'Multicast' : 'Unicast'),
+                      subtitle: Text(
+                        multicast
+                            ? 'Один поток для всех. Если Wi-Fi блокирует multicast, выключите этот режим.'
+                            : 'Капитан отправляет отдельную копию каждому зрителю.',
+                      ),
+                      onChanged: locked
+                          ? null
+                          : (v) => setState(() => multicast = v),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        if (multicast) ...[
+                          Expanded(
+                            child: TextField(
+                              controller: group,
+                              enabled: !locked,
+                              autocorrect: false,
+                              decoration: const InputDecoration(
+                                labelText: 'Multicast-группа',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                        ],
+                        SizedBox(
+                          width: 144,
+                          child: TextField(
+                            controller: port,
+                            enabled: !locked,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Порт TCP/UDP',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ] else
+                    TextField(
+                      key: ValueKey(hostMode),
+                      controller: hostMode ? server : invite,
+                      onChanged: hostMode ? null : (_) => _update(),
+                      enabled: !locked,
+                      keyboardType: TextInputType.url,
+                      autocorrect: false,
+                      decoration: InputDecoration(
+                        labelText: hostMode
+                            ? 'Адрес сервера'
+                            : 'Полная ссылка приглашения',
+                        hintText: hostMode
+                            ? 'https://ваш-сервер:8443'
+                            : 'lan://… или https://…',
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: code,
@@ -569,31 +725,39 @@ class _TavernHomeState extends State<TavernHome> with WidgetsBindingObserver {
                       counterText: '',
                     ),
                   ),
-                  ExpansionTile(
-                    key: const PageStorageKey('certificate-settings'),
-                    tilePadding: EdgeInsets.zero,
-                    title: const Text('Сертификат сервера'),
-                    leading: const Icon(Icons.verified_user_outlined),
-                    children: [
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          OutlinedButton.icon(
-                            onPressed: locked ? null : _importCa,
-                            icon: const Icon(Icons.verified_user_outlined),
-                            label: const Text(
-                              'Импорт root.crt для своего сервера',
+                  if (lanMode && !hostMode)
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: const Text('Локальная сеть'),
+                      leading: const Icon(Icons.lan_outlined),
+                      children: [_adapter(), const SizedBox(height: 12)],
+                    ),
+                  if (!lanMode)
+                    ExpansionTile(
+                      key: const PageStorageKey('certificate-settings'),
+                      tilePadding: EdgeInsets.zero,
+                      title: const Text('Сертификат сервера'),
+                      leading: const Icon(Icons.verified_user_outlined),
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: locked ? null : _importCa,
+                              icon: const Icon(Icons.verified_user_outlined),
+                              label: const Text(
+                                'Импорт root.crt для своего сервера',
+                              ),
                             ),
-                          ),
-                          TextButton(
-                            onPressed: locked ? null : _forgetTrust,
-                            child: const Text('Сбросить доверие'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
+                            TextButton(
+                              onPressed: locked ? null : _forgetTrust,
+                              child: const Text('Сбросить доверие'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   if (hostMode) ...[
                     const SizedBox(height: 20),
                     OutlinedButton.icon(

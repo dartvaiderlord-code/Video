@@ -19,17 +19,21 @@ class Signaling {
     required Uri origin,
     Uint8List? trustedCa,
     String? certificatePin,
+    String? lanPin,
     CertificateApprover? confirmCertificate,
     CertificateRememberer? onCertificateRemembered,
     required Map<String, dynamic> firstMessage,
     required Future<void> Function(Map<String, dynamic>) onMessage,
     required void Function(String) onFailure,
   }) async {
-    final context = SecurityContext(withTrustedRoots: true);
-    if (trustedCa != null) context.setTrustedCertificatesBytes(trustedCa);
+    // LAN uses only the per-room pin. No system CA, saved exceptions or proxy.
+    final context = SecurityContext(withTrustedRoots: lanPin == null);
+    if (lanPin == null && trustedCa != null) {
+      context.setTrustedCertificatesBytes(trustedCa);
+    }
     WebSocket? opened;
     ServerCertificate? remembered;
-    String? approvedPin = certificatePin;
+    String? approvedPin = lanPin ?? certificatePin;
     try {
       // The first failed handshake discovers the certificate without sending
       // room credentials. The second connection accepts only that exact DER hash.
@@ -50,6 +54,7 @@ class Signaling {
             );
             return approvedPin != null && presented!.fingerprint == approvedPin;
           };
+        if (lanPin != null) _http!.findProxy = (_) => 'DIRECT';
         try {
           opened = await WebSocket.connect(
             origin
@@ -66,7 +71,10 @@ class Signaling {
           _http?.close(force: true);
           if (_closed) return;
           final candidate = presented;
-          if (attempt != 0 || candidate == null || confirmCertificate == null) {
+          if (lanPin != null ||
+              attempt != 0 ||
+              candidate == null ||
+              confirmCertificate == null) {
             rethrow;
           }
           final decision = await confirmCertificate(candidate);
